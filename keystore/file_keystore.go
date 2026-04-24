@@ -19,21 +19,17 @@ package keystore
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
-
-	"golang.org/x/crypto/pbkdf2"
 
 	"github.com/elastic/elastic-agent-libs/config"
 	"github.com/elastic/elastic-agent-libs/file"
@@ -48,9 +44,6 @@ const (
 	iterationsCount = 10000
 	keyLength       = 32
 )
-
-// Version of the keystore format, will be added at the beginning of the file.
-var version = []byte("v1")
 
 // Packager defines a keystore that we can read the raw bytes and be packaged in an artifact.
 type Packager interface {
@@ -144,6 +137,10 @@ func (k *FileKeystore) Retrieve(key string) (*SecureString, error) {
 		return nil, ErrKeyDoesntExists
 	}
 	return NewSecureString(secret.Value), nil
+}
+
+func (k *FileKeystore) hashPassword(password string, salt []byte) ([]byte, error) {
+	return pbkdf2.Key(sha512.New, password, salt, iterationsCount, keyLength)
 }
 
 // Store add the key pair to the secret store and mark the store as dirty.
@@ -278,24 +275,18 @@ func (k *FileKeystore) doSave(override bool) error {
 }
 
 func (k *FileKeystore) loadRaw() ([]byte, error) {
-	f, err := os.OpenFile(k.Path, os.O_RDONLY, filePermission)
+	raw, err := os.ReadFile(k.Path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	defer f.Close()
 
 	if k.isStrictPerms {
 		if err := k.checkPermissions(k.Path); err != nil {
 			return nil, err
 		}
-	}
-
-	raw, err := ioutil.ReadAll(f)
-	if err != nil {
-		return nil, err
 	}
 
 	v := raw[0:len(version)]
@@ -330,89 +321,6 @@ func (k *FileKeystore) load() error {
 	}
 	jsonDecoder := json.NewDecoder(plaintext)
 	return jsonDecoder.Decode(&k.secrets)
-}
-
-// Encrypt the data payload using a derived keys and the AES-256-GCM algorithm.
-func (k *FileKeystore) encrypt(reader io.Reader) (io.Reader, error) {
-	// randomly generate the salt and the initialization vector, this information will be saved
-	// on disk in the file as part of the header
-	iv, err := randomBytes(iVLength)
-
-	if err != nil {
-		return nil, err
-	}
-
-	salt, err := randomBytes(saltLength)
-	if err != nil {
-		return nil, err
-	}
-
-	// Stretch the user provided key
-	password, _ := k.password.Get()
-	passwordBytes := k.hashPassword(password, salt)
-
-	// Select AES-256: because len(passwordBytes) == 32 bytes
-	block, err := aes.NewCipher(passwordBytes)
-	if err != nil {
-		return nil, fmt.Errorf("could not create the keystore cipher to encrypt, error: %w", err)
-	}
-
-	aesgcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("could not create the keystore cipher to encrypt, error: %w", err)
-	}
-
-	data, err := ioutil.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("could not read unencrypted data, error: %w", err)
-	}
-
-	encodedBytes := aesgcm.Seal(nil, iv, data, nil)
-
-	// Generate the payload with all the additional information required to decrypt the
-	// output format of the document: VERSION|SALT|IV|PAYLOAD
-	buf := bytes.NewBuffer(salt)
-	buf.Write(iv)
-	buf.Write(encodedBytes)
-
-	return buf, nil
-}
-
-// should receive an io.reader...
-func (k *FileKeystore) decrypt(reader io.Reader) (io.Reader, error) {
-	data, err := ioutil.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("could not read all the data from the encrypted file, error: %w", err)
-	}
-
-	if len(data) < saltLength+iVLength+1 {
-		return nil, fmt.Errorf("missing information in the file for decrypting the keystore")
-	}
-
-	// extract the necessary information to decrypt the data from the data payload
-	salt := data[0:saltLength]
-	iv := data[saltLength : saltLength+iVLength]
-	encodedBytes := data[saltLength+iVLength:]
-
-	password, _ := k.password.Get()
-	passwordBytes := k.hashPassword(password, salt)
-
-	block, err := aes.NewCipher(passwordBytes)
-	if err != nil {
-		return nil, fmt.Errorf("could not create the keystore cipher to decrypt the data: %w", err)
-	}
-
-	aesgcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("could not create the keystore cipher to decrypt the data: %w", err)
-	}
-
-	decodedBytes, err := aesgcm.Open(nil, iv, encodedBytes, nil)
-	if err != nil {
-		return nil, fmt.Errorf("could not decrypt keystore data: %w", err)
-	}
-
-	return bytes.NewReader(decodedBytes), nil
 }
 
 // checkPermission enforces permission on the keystore file itself, the file should have strict
@@ -461,10 +369,6 @@ func (k *FileKeystore) Package() ([]byte, error) {
 // ConfiguredPath returns the path to the keystore.
 func (k *FileKeystore) ConfiguredPath() string {
 	return k.Path
-}
-
-func (k *FileKeystore) hashPassword(password, salt []byte) []byte {
-	return pbkdf2.Key(password, salt, iterationsCount, keyLength, sha512.New)
 }
 
 // randomBytes return a slice of random bytes of the defined length

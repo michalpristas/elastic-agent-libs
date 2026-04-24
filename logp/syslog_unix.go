@@ -16,7 +16,6 @@
 // under the License.
 
 //go:build !windows && !nacl && !plan9
-// +build !windows,!nacl,!plan9
 
 package logp
 
@@ -100,6 +99,11 @@ func (c *syslogCore) Clone() *syslogCore {
 	clone.fields = make([]zapcore.Field, len(c.fields), len(c.fields)+10)
 	copy(clone.fields, c.fields)
 	return &clone
+}
+
+// Close calls close in the syslog writer
+func (c *syslogCore) Close() error {
+	return c.writer.Close()
 }
 
 func replaceTabsWithSpaces(b []byte, n int) {

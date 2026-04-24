@@ -18,6 +18,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -47,12 +48,12 @@ type Config struct {
 	Stats   IOStatser
 }
 
-func NewClient(c Config, network, host string, defaultPort int) (*Client, error) {
+func NewClient(c Config, network, host string, defaultPort int, logger *logp.Logger) (*Client, error) {
 	// do some sanity checks regarding network and Config matching +
 	// address being parseable
 	switch network {
-	case "tcp", "tcp4", "tcp6": // nolint: goconst // we do not win anything by making tcp a const
-	case "udp", "udp4", "udp6": // nolint: goconst // we do not win anything by making udp a const
+	case "tcp", "tcp4", "tcp6":
+	case "udp", "udp4", "udp6":
 		if c.TLS == nil && c.Proxy == nil {
 			break
 		}
@@ -61,15 +62,15 @@ func NewClient(c Config, network, host string, defaultPort int) (*Client, error)
 		return nil, fmt.Errorf("unsupported network type %v", network)
 	}
 
-	dialer, err := MakeDialer(c)
+	dialer, err := MakeDialer(c, logger)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewClientWithDialer(dialer, c, network, host, defaultPort)
+	return NewClientWithDialer(dialer, c, network, host, defaultPort, logger)
 }
 
-func NewClientWithDialer(d Dialer, c Config, network, host string, defaultPort int) (*Client, error) {
+func NewClientWithDialer(d Dialer, c Config, network, host string, defaultPort int, logger *logp.Logger) (*Client, error) {
 	// check address being parseable
 	host = fullAddress(host, defaultPort)
 	_, _, err := net.SplitHostPort(host)
@@ -78,7 +79,7 @@ func NewClientWithDialer(d Dialer, c Config, network, host string, defaultPort i
 	}
 
 	client := &Client{
-		log:     logp.NewLogger(logSelector),
+		log:     logger.Named(logSelector),
 		dialer:  d,
 		network: network,
 		host:    host,
@@ -88,6 +89,10 @@ func NewClientWithDialer(d Dialer, c Config, network, host string, defaultPort i
 }
 
 func (c *Client) Connect() error {
+	return c.ConnectContext(context.Background())
+}
+
+func (c *Client) ConnectContext(ctx context.Context) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
@@ -96,7 +101,7 @@ func (c *Client) Connect() error {
 		c.conn = nil
 	}
 
-	conn, err := c.dialer.Dial(c.network, c.host)
+	conn, err := c.dialer.DialContext(ctx, c.network, c.host)
 	if err != nil {
 		return err
 	}
@@ -206,7 +211,7 @@ func (c *Client) handleError(err error) error {
 		c.log.Debugf("handle error: %+v", err)
 
 		var nerr net.Error
-		if errors.As(err, &nerr) && !(nerr.Temporary() || nerr.Timeout()) {
+		if errors.As(err, &nerr) && !nerr.Timeout() {
 			_ = c.Close()
 		}
 	}
@@ -217,7 +222,7 @@ func (c *Client) Test(d testing.Driver) {
 	d.Run("logstash: "+c.host, func(d testing.Driver) {
 		d.Run("connection", func(d testing.Driver) {
 			netDialer := TestNetDialer(d, c.config.Timeout)
-			_, err := netDialer.Dial("tcp", c.host)
+			_, err := netDialer.DialContext(context.Background(), "tcp", c.host)
 			d.Fatal("dial up", err)
 		})
 
@@ -226,8 +231,8 @@ func (c *Client) Test(d testing.Driver) {
 		} else {
 			d.Run("TLS", func(d testing.Driver) {
 				netDialer := NetDialer(c.config.Timeout)
-				tlsDialer := TestTLSDialer(d, netDialer, c.config.TLS, c.config.Timeout)
-				_, err := tlsDialer.Dial("tcp", c.host)
+				tlsDialer := TestTLSDialer(d, netDialer, c.config.TLS, c.config.Timeout, c.log)
+				_, err := tlsDialer.DialContext(context.Background(), "tcp", c.host)
 				d.Fatal("dial up", err)
 			})
 		}

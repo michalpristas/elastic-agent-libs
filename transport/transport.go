@@ -18,6 +18,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"net"
 
@@ -26,30 +27,35 @@ import (
 
 type Dialer interface {
 	Dial(network, address string) (net.Conn, error)
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-type DialerFunc func(network, address string) (net.Conn, error)
+type DialerFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
 var (
 	ErrNotConnected = errors.New("client is not connected")
 )
 
 func (d DialerFunc) Dial(network, address string) (net.Conn, error) {
-	return d(network, address)
+	return d(context.Background(), network, address)
 }
 
-func Dial(c Config, network, address string) (net.Conn, error) {
-	d, err := MakeDialer(c)
+func (d DialerFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d(ctx, network, address)
+}
+
+func DialContext(ctx context.Context, c Config, network, address string) (net.Conn, error) {
+	d, err := MakeDialer(c, logp.NewLogger(""))
 	if err != nil {
 		return nil, err
 	}
-	return d.Dial(network, address)
+	return d.DialContext(ctx, network, address)
 }
 
-func MakeDialer(c Config) (Dialer, error) {
+func MakeDialer(c Config, logger *logp.Logger) (Dialer, error) {
 	var err error
 	dialer := NetDialer(c.Timeout)
-	dialer, err = ProxyDialer(logp.NewLogger(logSelector), c.Proxy, dialer)
+	dialer, err = ProxyDialer(logger.Named(logSelector), c.Proxy, dialer)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +64,7 @@ func MakeDialer(c Config) (Dialer, error) {
 	}
 
 	if c.TLS != nil {
-		return TLSDialer(dialer, c.TLS, c.Timeout), nil
+		return TLSDialer(dialer, c.TLS, c.Timeout, logger), nil
 	}
 	return dialer, nil
 }

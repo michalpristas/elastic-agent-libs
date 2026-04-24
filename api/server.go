@@ -18,6 +18,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -39,6 +40,7 @@ const (
 type Server struct {
 	log    *logp.Logger
 	mux    *http.ServeMux
+	srv    *http.Server
 	l      net.Listener
 	config Config
 }
@@ -54,13 +56,28 @@ func New(log *logp.Logger, mux *http.ServeMux, c *config.C) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	return new(log, mux, cfg)
+}
 
+// NewFromConfig creates a new API server from the given Config object.
+func NewFromConfig(log *logp.Logger, mux *http.ServeMux, cfg Config) (*Server, error) {
+	return new(log, mux, cfg)
+}
+
+// new creates the server from a config struct
+func new(log *logp.Logger, mux *http.ServeMux, cfg Config) (*Server, error) {
+	srv := &http.Server{ReadHeaderTimeout: cfg.Timeout}
 	l, err := makeListener(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Server{mux: mux, l: l, config: cfg, log: log.Named("api")}, nil
+	return &Server{mux: mux, srv: srv, l: l, config: cfg, log: log.Named("api")}, nil
+}
+
+// AddRoute adds a route to the server mux
+func (s *Server) AddRoute(path string, handler HandlerFunc) {
+	s.mux.HandleFunc(path, handler)
 }
 
 // Start starts the HTTP server and accepting new connection.
@@ -68,7 +85,8 @@ func (s *Server) Start() {
 	s.log.Info("Starting stats endpoint")
 	go func(l net.Listener) {
 		s.log.Infof("Metrics endpoint listening on: %s (configured: %s)", l.Addr().String(), s.config.Host)
-		err := http.Serve(l, s.mux)
+		s.srv.Handler = s.mux
+		err := s.srv.Serve(l)
 		s.log.Infof("Stats endpoint (%s) finished: %v", l.Addr().String(), err)
 	}(s.l)
 }
@@ -76,6 +94,17 @@ func (s *Server) Start() {
 // Stop stops the API server and free any resource associated with the process like unix sockets.
 func (s *Server) Stop() error {
 	return s.l.Close()
+}
+
+// Shutdown gracefully drains the API server of connections by using the go [net/http.Server.Shutdown] function
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.srv.Shutdown(ctx)
+}
+
+// Addr returns the network address of the server
+// This is useful for tests, where we usually pass the port as `0` to get allocated a random free port
+func (s *Server) Addr() net.Addr {
+	return s.l.Addr()
 }
 
 // AttachHandler will attach a handler at the specified route and return an error instead of panicing.
@@ -94,7 +123,7 @@ func (s *Server) AttachHandler(route string, h http.Handler) (err error) {
 	}()
 	s.log.Infof("Attempting to attach %q to server.", route)
 	s.mux.Handle(route, h)
-	return //nolint:nakedret // returning from recover
+	return // returning from recover
 }
 
 func parse(host string, port int) (string, string, error) {

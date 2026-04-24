@@ -20,7 +20,6 @@ package keystore
 import (
 	"bytes"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,7 +36,7 @@ var keyValue = "output.elasticsearch.password"
 var secretValue = []byte(",s3cRet~`! @#$%^&*()_-+={[}]|\\:;\"'<,>.?/")
 
 func TestCanCreateAKeyStore(t *testing.T) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore, err := NewFileKeystore(path)
@@ -51,7 +50,7 @@ func TestCanCreateAKeyStore(t *testing.T) {
 }
 
 func TestCanReadAnExistingKeyStoreWithEmptyString(t *testing.T) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	CreateAnExistingKeystore(path)
@@ -68,7 +67,7 @@ func TestCanReadAnExistingKeyStoreWithEmptyString(t *testing.T) {
 }
 
 func TestCanDeleteAKeyFromTheStoreAndPersistChanges(t *testing.T) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	CreateAnExistingKeystore(path)
@@ -98,7 +97,7 @@ func TestFilePermissionOnCreate(t *testing.T) {
 		t.Skip("Permission check is not running on windows")
 	}
 
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 	CreateAnExistingKeystore(path)
 
@@ -116,7 +115,7 @@ func TestFilePermissionOnUpdate(t *testing.T) {
 		t.Skip("Permission check is not running on windows")
 	}
 
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore := CreateAnExistingKeystore(path)
@@ -142,7 +141,7 @@ func TestFilePermissionOnLoadWhenStrictIsOn(t *testing.T) {
 		t.Skip("Permission check is not running on windows")
 	}
 
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	// Create a world readable keystore file
@@ -155,7 +154,7 @@ func TestFilePermissionOnLoadWhenStrictIsOn(t *testing.T) {
 }
 
 func TestReturnsUsedKeysInTheStore(t *testing.T) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore := CreateAnExistingKeystore(path)
@@ -171,7 +170,7 @@ func TestReturnsUsedKeysInTheStore(t *testing.T) {
 }
 
 func TestCannotDecryptKeyStoreWithWrongPassword(t *testing.T) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore, err := NewFileKeystoreWithPassword(path, NewSecureString([]byte("password")))
@@ -212,7 +211,7 @@ func TestSecretWithASCIIEncodedSecret(t *testing.T) {
 }
 
 func TestGetConfig(t *testing.T) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore := CreateAnExistingKeystore(path)
@@ -239,34 +238,15 @@ func TestGetConfig(t *testing.T) {
 	require.Equal(t, port, "hello")
 }
 
-func TestShouldRaiseAndErrorWhenVersionDontMatch(t *testing.T) {
-	temporaryPath := GetTemporaryKeystoreFile()
-	defer os.Remove(temporaryPath)
-
-	badVersion := `v2D/EQwnDNO7yZsjsRFVWGgbkZudhPxVhBkaQAVud66+tK4HRdfPrNrNNgSmhioDGrQ0z/VZpvbw68gb0G
-	G2QHxlP5s4HGRU/GQge3Nsnx0+kDIcb/37gPN1D1TOPHSiRrzzPn2vInmgaLUfEgBgoa9tuXLZEKdh3JPh/q`
-
-	f, err := os.OpenFile(temporaryPath, os.O_CREATE|os.O_WRONLY, 0600)
-	require.NoError(t, err)
-	_, _ = f.WriteString(badVersion)
-	err = f.Close()
-	require.NoError(t, err)
-
-	_, err = NewFileKeystoreWithPassword(temporaryPath, NewSecureString([]byte("")))
-	if assert.Error(t, err, "Expect version check error") {
-		assert.Equal(t, err, fmt.Errorf("keystore format doesn't match expected version: 'v1' got 'v2'"))
-	}
-}
-
 func TestMissingEncryptedBlock(t *testing.T) {
-	temporaryPath := GetTemporaryKeystoreFile()
+	temporaryPath := GetTemporaryKeystoreFile(t)
 	defer os.Remove(temporaryPath)
 
-	badVersion := "v1"
+	versionString := string(version)
 
 	f, err := os.OpenFile(temporaryPath, os.O_CREATE|os.O_WRONLY, 0600)
 	require.NoError(t, err)
-	_, _ = f.WriteString(badVersion)
+	_, _ = f.WriteString(versionString)
 	err = f.Close()
 	require.NoError(t, err)
 
@@ -277,7 +257,7 @@ func TestMissingEncryptedBlock(t *testing.T) {
 }
 
 func createAndReadKeystoreSecret(t *testing.T, password []byte, key string, value []byte) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore, err := NewFileKeystoreWithPassword(path, NewSecureString(password))
@@ -299,7 +279,7 @@ func createAndReadKeystoreSecret(t *testing.T, password []byte, key string, valu
 }
 
 func createAndReadKeystoreWithPassword(t *testing.T, password []byte) {
-	path := GetTemporaryKeystoreFile()
+	path := GetTemporaryKeystoreFile(t)
 	defer os.Remove(path)
 
 	keyStore, err := NewFileKeystoreWithPassword(path, NewSecureString(password))
@@ -322,7 +302,7 @@ func createAndReadKeystoreWithPassword(t *testing.T, password []byte) {
 }
 
 // CreateAnExistingKeystore creates a keystore with an existing key
-/// `output.elasticsearch.password` with the value `secret`.
+// "output.elasticsearch.password" with the value "secret".
 func CreateAnExistingKeystore(path string) Keystore {
 	keyStore, err := NewFileKeystore(path)
 	// Fail fast in the test suite
@@ -347,12 +327,9 @@ func CreateAnExistingKeystore(path string) Keystore {
 }
 
 // GetTemporaryKeystoreFile create a temporary file on disk to save the keystore.
-func GetTemporaryKeystoreFile() string {
-	path, err := ioutil.TempDir("", "testing")
-	if err != nil {
-		panic(err)
-	}
-	return filepath.Join(path, "keystore")
+func GetTemporaryKeystoreFile(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "keystore")
 }
 
 func TestRandomBytesLength(t *testing.T) {

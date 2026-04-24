@@ -20,27 +20,21 @@ package tlscommon
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"fmt"
-	"io/ioutil"
-	"math/big"
 	"net"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/elastic/elastic-agent-libs/config"
+	"github.com/elastic/elastic-agent-libs/iobuf"
+	"github.com/elastic/elastic-agent-libs/logp/logptest"
+	"github.com/elastic/elastic-agent-libs/transport/tlscommontest"
 )
-
-var ser int64 = 1
 
 func TestCAPinning(t *testing.T) {
 	const (
@@ -51,14 +45,14 @@ func TestCAPinning(t *testing.T) {
 	t.Run("when the ca_sha256 field is not defined we use normal certificate validation", func(t *testing.T) {
 		cfg := config.MustNewConfigFrom(map[string]interface{}{
 			"verification_mode":       "strict",
-			"certificate_authorities": []string{"ca_test.pem"},
+			"certificate_authorities": []string{"testdata/ca_test.pem"},
 		})
 
 		config := &Config{}
 		err := cfg.Unpack(config)
 		require.NoError(t, err)
 
-		tlsCfg, err := LoadTLSConfig(config)
+		tlsCfg, err := LoadTLSConfig(config, logptest.NewTestingLogger(t, ""))
 		require.NoError(t, err)
 
 		tls := tlsCfg.BuildModuleClientConfig(host)
@@ -74,7 +68,7 @@ func TestCAPinning(t *testing.T) {
 		err := cfg.Unpack(config)
 		require.NoError(t, err)
 
-		tlsCfg, err := LoadTLSConfig(config)
+		tlsCfg, err := LoadTLSConfig(config, logptest.NewTestingLogger(t, ""))
 		require.NoError(t, err)
 
 		tls := tlsCfg.BuildModuleClientConfig(host)
@@ -91,10 +85,10 @@ func TestCAPinning(t *testing.T) {
 			t.Run(mode.String(), func(t *testing.T) {
 				msg := []byte("OK received message")
 
-				ca, err := genCA()
+				ca, err := tlscommontest.GenCA()
 				require.NoError(t, err)
 
-				serverCert, err := genSignedCert(ca, x509.KeyUsageDigitalSignature, false)
+				serverCert, err := tlscommontest.GenSignedCert(ca, x509.KeyUsageDigitalSignature, false, "localhost", []string{"localhost"}, nil, false)
 				require.NoError(t, err)
 
 				mux := http.NewServeMux()
@@ -105,7 +99,7 @@ func TestCAPinning(t *testing.T) {
 
 				l, err := net.Listen("tcp", addr)
 
-				server := &http.Server{
+				server := &http.Server{ //nolint:gosec // testing
 					Handler: mux,
 					TLSConfig: &tls.Config{ //nolint:gosec // testing
 						Certificates: []tls.Certificate{
@@ -150,7 +144,7 @@ func TestCAPinning(t *testing.T) {
 				resp, err := client.Do(req)
 				require.NoError(t, err)
 				defer resp.Body.Close()
-				content, err := ioutil.ReadAll(resp.Body)
+				content, err := iobuf.ReadAll(resp.Body)
 				require.NoError(t, err)
 
 				assert.True(t, bytes.Equal(msg, content))
@@ -169,13 +163,13 @@ func TestCAPinning(t *testing.T) {
 	t.Run("CA Root -> Intermediate -> Certificate and we receive the CA Root Pin", func(t *testing.T) {
 		msg := []byte("OK received message")
 
-		ca, err := genCA()
+		ca, err := tlscommontest.GenCA()
 		require.NoError(t, err)
 
-		intermediate, err := genSignedCert(ca, x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign, true)
+		intermediate, err := tlscommontest.GenSignedCert(ca, x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign, true, "localhost", []string{"localhost"}, nil, false)
 		require.NoError(t, err)
 
-		serverCert, err := genSignedCert(intermediate, x509.KeyUsageDigitalSignature, false)
+		serverCert, err := tlscommontest.GenSignedCert(intermediate, x509.KeyUsageDigitalSignature, false, "localhost", []string{"localhost"}, nil, false)
 		require.NoError(t, err)
 
 		mux := http.NewServeMux()
@@ -191,7 +185,7 @@ func TestCAPinning(t *testing.T) {
 		// RootCAs will trust the intermediate, intermediate will trust the server.
 		serverCert.Certificate = append(serverCert.Certificate, intermediate.Certificate...)
 
-		server := &http.Server{
+		server := &http.Server{ //nolint:gosec // testing
 			Handler: mux,
 			TLSConfig: &tls.Config{ //nolint:gosec // testing
 				Certificates: []tls.Certificate{
@@ -234,7 +228,7 @@ func TestCAPinning(t *testing.T) {
 		resp, err := client.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
-		content, err := ioutil.ReadAll(resp.Body)
+		content, err := iobuf.ReadAll(resp.Body)
 		require.NoError(t, err)
 
 		assert.True(t, bytes.Equal(msg, content))
@@ -243,13 +237,13 @@ func TestCAPinning(t *testing.T) {
 	t.Run("When we have the wrong pin we refuse to connect", func(t *testing.T) {
 		msg := []byte("OK received message")
 
-		ca, err := genCA()
+		ca, err := tlscommontest.GenCA()
 		require.NoError(t, err)
 
-		intermediate, err := genSignedCert(ca, x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign, true)
+		intermediate, err := tlscommontest.GenSignedCert(ca, x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign, true, "localhost", []string{"localhost"}, nil, false)
 		require.NoError(t, err)
 
-		serverCert, err := genSignedCert(intermediate, x509.KeyUsageDigitalSignature, false)
+		serverCert, err := tlscommontest.GenSignedCert(intermediate, x509.KeyUsageDigitalSignature, false, "localhost", []string{"localhost"}, nil, false)
 		require.NoError(t, err)
 
 		mux := http.NewServeMux()
@@ -265,7 +259,7 @@ func TestCAPinning(t *testing.T) {
 		// RootCAs will trust the intermediate, intermediate will trust the server.
 		serverCert.Certificate = append(serverCert.Certificate, intermediate.Certificate...)
 
-		server := &http.Server{
+		server := &http.Server{ //nolint:gosec // testing
 			Handler: mux,
 			TLSConfig: &tls.Config{ //nolint:gosec // testing
 				Certificates: []tls.Certificate{
@@ -308,103 +302,4 @@ func TestCAPinning(t *testing.T) {
 		_, err = client.Do(req) //nolint: bodyclose // body cannot be closed because it is nil
 		require.Error(t, err)
 	})
-}
-
-func genCA() (tls.Certificate, error) {
-	ca := &x509.Certificate{
-		SerialNumber: serial(),
-		Subject: pkix.Name{
-			CommonName:    "localhost",
-			Organization:  []string{"TESTING"},
-			Country:       []string{"CANADA"},
-			Province:      []string{"QUEBEC"},
-			Locality:      []string{"MONTREAL"},
-			StreetAddress: []string{"testing road"},
-			PostalCode:    []string{"HOH OHO"},
-		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(1 * time.Hour),
-		IsCA:                  true,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		BasicConstraintsValid: true,
-	}
-
-	caKey, err := rsa.GenerateKey(rand.Reader, 2048) // less secure key for quicker testing.
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("fail to generate RSA key: %w", err)
-	}
-
-	caBytes, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("fail to create certificate: %w", err)
-	}
-
-	leaf, err := x509.ParseCertificate(caBytes)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("fail to parse certificate: %w", err)
-	}
-
-	return tls.Certificate{
-		Certificate: [][]byte{caBytes},
-		PrivateKey:  caKey,
-		Leaf:        leaf,
-	}, nil
-}
-
-// genSignedCert generates a CA and KeyPair and remove the need to depends on code of agent.
-func genSignedCert(ca tls.Certificate, keyUsage x509.KeyUsage, isCA bool) (tls.Certificate, error) {
-	// Create another Cert/key
-	cert := &x509.Certificate{
-		DNSNames:     []string{"localhost"},
-		SerialNumber: big.NewInt(2000),
-		Subject: pkix.Name{
-			CommonName:    "localhost",
-			Organization:  []string{"TESTING"},
-			Country:       []string{"CANADA"},
-			Province:      []string{"QUEBEC"},
-			Locality:      []string{"MONTREAL"},
-			StreetAddress: []string{"testing road"},
-			PostalCode:    []string{"HOH OHO"},
-		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(1 * time.Hour),
-		IsCA:                  isCA,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		KeyUsage:              keyUsage,
-		BasicConstraintsValid: true,
-	}
-
-	certKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("fail to generate RSA key: %w", err)
-	}
-
-	certBytes, err := x509.CreateCertificate(
-		rand.Reader,
-		cert,
-		ca.Leaf,
-		&certKey.PublicKey,
-		ca.PrivateKey,
-	)
-
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("fail to create signed certificate: %w", err)
-	}
-
-	leaf, err := x509.ParseCertificate(certBytes)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("fail to parse the certificate: %w", err)
-	}
-
-	return tls.Certificate{
-		Certificate: [][]byte{certBytes},
-		PrivateKey:  certKey,
-		Leaf:        leaf,
-	}, nil
-}
-
-func serial() *big.Int {
-	ser = ser + 1
-	return big.NewInt(ser)
 }

@@ -38,8 +38,10 @@ type Config struct {
 	Files   FileConfig    `config:"files"`
 	Metrics MetricsConfig `config:"metrics"`
 
+	WithFields map[string]any `config:"with_fields" yaml:"with_fields"`
+
 	environment Environment
-	addCaller   bool // Adds package and line number info to messages.
+	AddCaller   bool // Adds package and line number info to messages.
 	development bool // Controls how DPanic behaves.
 }
 
@@ -70,8 +72,20 @@ const (
 // DefaultConfig returns the default config options for a given environment the
 // Beat is supposed to be run within.
 func DefaultConfig(environment Environment) Config {
+	toFiles := true
+	toStderr := false
+
+	// For container and systemd environments, we don't write to files by default.
+	switch environment {
+	case ContainerEnvironment, SystemdEnvironment:
+		toFiles = false
+		toStderr = true
+	}
+
 	return Config{
-		Level: defaultLevel,
+		Level:    defaultLevel,
+		ToFiles:  toFiles,
+		ToStderr: toStderr,
 		Files: FileConfig{
 			MaxSize:         10 * 1024 * 1024,
 			MaxBackups:      7,
@@ -84,7 +98,31 @@ func DefaultConfig(environment Environment) Config {
 			Period:  30 * time.Second,
 		},
 		environment: environment,
-		addCaller:   true,
+		AddCaller:   true,
+	}
+}
+
+// DefaultEventConfig returns the default config options for the event logger in
+// a given environment the Beat is supposed to be run within.
+func DefaultEventConfig(environment Environment) Config {
+	return Config{
+		Level:    defaultLevel,
+		ToFiles:  true,
+		ToStderr: false,
+		Files: FileConfig{
+			MaxSize:         5 * 1024 * 1024, // 5Mb
+			MaxBackups:      2,
+			Permissions:     0600,
+			Interval:        0,
+			RotateOnStartup: false,
+			RedirectStderr:  false,
+			Name:            "event-data",
+		},
+		Metrics: MetricsConfig{
+			Enabled: false,
+		},
+		environment: environment,
+		AddCaller:   true,
 	}
 }
 

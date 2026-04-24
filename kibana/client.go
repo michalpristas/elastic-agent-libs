@@ -22,9 +22,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -32,8 +32,6 @@ import (
 	"net/url"
 	"path"
 	"strings"
-
-	"github.com/joeshaw/multierror"
 
 	"github.com/elastic/elastic-agent-libs/config"
 	"github.com/elastic/elastic-agent-libs/logp"
@@ -82,14 +80,18 @@ func extractError(result []byte) error {
 		}
 	}
 	if err := json.Unmarshal(result, &kibanaResult); err != nil {
-		return err
+		return fmt.Errorf("error extracting JSON for error response: %w", err)
 	}
-	var errs multierror.Errors
+	var errs []error
 	if kibanaResult.Message != "" {
 		for _, err := range kibanaResult.Attributes.Objects {
 			errs = append(errs, fmt.Errorf("id: %s, message: %s", err.ID, err.Error.Message))
 		}
-		return fmt.Errorf("%s: %w", kibanaResult.Message, errs.Err())
+		if len(errs) == 0 {
+			return fmt.Errorf("%s", kibanaResult.Message)
+		}
+		return fmt.Errorf("%s: %w", kibanaResult.Message, errors.Join(errs...))
+
 	}
 	return nil
 }
@@ -110,15 +112,15 @@ func extractMessage(result []byte) error {
 		}
 	}
 	if err := json.Unmarshal(result, &kibanaResult); err != nil {
-		return nil // nolint: nilerr // we suppress some malformed errors on purpose
+		return nil //nolint:nilerr // we suppress some malformed errors on purpose
 	}
 
 	if !kibanaResult.Success {
-		var errs multierror.Errors
+		var errs []error
 		for _, err := range kibanaResult.Errors {
 			errs = append(errs, fmt.Errorf("error: %s, asset ID=%s; asset type=%s; references=%+v", err.Error.Type, err.ID, err.Type, err.Error.References))
 		}
-		return errs.Err()
+		return errors.Join(errs...)
 	}
 
 	return nil
@@ -139,7 +141,7 @@ func NewClientWithConfig(config *ClientConfig, binaryName, version, commit, buil
 	return NewClientWithConfigDefault(config, 5601, binaryName, version, commit, buildtime)
 }
 
-// NewClientWithConfig creates and returns a kibana client using the given config
+// NewClientWithConfigDefault creates and returns a kibana client using the given config
 func NewClientWithConfigDefault(config *ClientConfig, defaultPort int, binaryName, version, commit, buildtime string) (*Client, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -223,7 +225,7 @@ func (conn *Connection) Request(method, extraPath string,
 	}
 	defer resp.Body.Close()
 
-	result, err := ioutil.ReadAll(resp.Body)
+	result, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return 0, nil, fmt.Errorf("fail to read response: %w", err)
 	}
@@ -237,7 +239,7 @@ func (conn *Connection) Request(method, extraPath string,
 	return resp.StatusCode, result, retError
 }
 
-// Sends an application/json request to Kibana with appropriate kbn headers
+// Send an application/json request to Kibana with appropriate kbn headers
 func (conn *Connection) Send(method, extraPath string,
 	params url.Values, headers http.Header, body io.Reader) (*http.Response, error) {
 
@@ -304,9 +306,13 @@ func (client *Client) readVersion() error {
 	}
 
 	code, result, err := client.Connection.Request("GET", statusAPI, nil, nil, nil)
-	if err != nil || code >= 400 {
-		return fmt.Errorf("HTTP GET request to %s/api/status fails: %w. Response: %s",
-			client.Connection.URL, err, truncateString(result))
+	if err != nil {
+		return fmt.Errorf("HTTP GET request to %s/api/status fails: %w (status=%d). Response: %s",
+			client.Connection.URL, err, code, truncateString(result))
+	}
+	if code >= 400 {
+		return fmt.Errorf("HTTP GET request to %s/api/status fails: status=%d. Response: %s",
+			client.Connection.URL, code, truncateString(result))
 	}
 
 	var versionString string
@@ -338,6 +344,46 @@ func (client *Client) readVersion() error {
 // IgnoreVersion was set when creating the client.
 func (client *Client) GetVersion() version.V { return client.Version }
 
+// KibanaIsServerless returns true if we're talking to a serverless instance.
+func (client *Client) KibanaIsServerless() (bool, error) {
+
+	type apiStatus struct {
+		Version struct {
+			BuildFlavor string `json:"build_flavor"`
+		} `json:"version"`
+	}
+
+	// we can send a GET to `/api/status` without auth, but it won't actually return version info.
+	params := http.Header{}
+	if client.APIKey != "" {
+		v := "ApiKey " + base64.StdEncoding.EncodeToString([]byte(client.APIKey))
+		params.Add("Authorization", v)
+	}
+
+	ret, resp, err := client.Connection.Request("GET", "/api/status", nil, params, nil)
+	if err != nil {
+		return false, fmt.Errorf("error in HTTP request: %w", err)
+	}
+
+	respString := string(resp)
+	if ret > http.StatusMultipleChoices {
+		return false, fmt.Errorf("got invalid response code: %v (%s)", ret, respString)
+	}
+
+	status := apiStatus{}
+	err = json.Unmarshal(resp, &status)
+	if err != nil {
+		return false, fmt.Errorf("error unmarshalling JSON: %w", err)
+	}
+
+	if status.Version.BuildFlavor == "serverless" {
+		return true, nil
+	} else {
+		return false, nil
+	}
+
+}
+
 func (client *Client) ImportMultiPartFormFile(url string, params url.Values, filename string, contents string) error {
 	buf := &bytes.Buffer{}
 	w := multipart.NewWriter(buf)
@@ -356,11 +402,18 @@ func (client *Client) ImportMultiPartFormFile(url string, params url.Values, fil
 	}
 	w.Close()
 
-	headers := http.Header{}
-	headers.Add("Content-Type", w.FormDataContentType())
-	statusCode, response, err := client.Connection.Request("POST", url, params, headers, buf)
-	if err != nil || statusCode >= 300 {
+	// On serverless, special header is required to talk to this endpoint
+	sendHeaders := http.Header{}
+	sendHeaders.Add("Content-Type", w.FormDataContentType())
+	if serverless, _ := client.KibanaIsServerless(); serverless {
+		sendHeaders.Add("x-elastic-internal-origin", "elastic-agent-libs")
+	}
+	statusCode, response, err := client.Connection.Request("POST", url, params, sendHeaders, buf)
+	if err != nil {
 		return fmt.Errorf("returned %d to import file: %w. Response: %s", statusCode, err, response)
+	}
+	if statusCode >= 300 {
+		return fmt.Errorf("returned %d to import file. Response: %s", statusCode, response)
 	}
 
 	client.log.Debugf("Imported multipart file to %s with params %v", url, params)

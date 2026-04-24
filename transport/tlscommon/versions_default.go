@@ -15,9 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//go:build go1.13
-// +build go1.13
-
 package tlscommon
 
 import (
@@ -30,16 +27,15 @@ const (
 	TLSVersion11 TLSVersion = tls.VersionTLS11
 	TLSVersion12 TLSVersion = tls.VersionTLS12
 	TLSVersion13 TLSVersion = tls.VersionTLS13
+)
 
-	// TLSVersionMin is the min TLS version supported.
-	TLSVersionMin = TLSVersion10
-
+var (
 	// TLSVersionMax is the max TLS version supported.
 	TLSVersionMax = TLSVersion13
 
 	// TLSVersionDefaultMin is the minimal default TLS version that is
 	// enabled by default. TLSVersionDefaultMin is >= TLSVersionMin
-	TLSVersionDefaultMin = TLSVersion11
+	TLSVersionDefaultMin = TLSVersion12
 
 	// TLSVersionDefaultMax is the max default TLS version that
 	// is enabled by default.
@@ -48,7 +44,6 @@ const (
 
 // TLSDefaultVersions list of versions of TLS we should support.
 var TLSDefaultVersions = []TLSVersion{
-	TLSVersion11,
 	TLSVersion12,
 	TLSVersion13,
 }

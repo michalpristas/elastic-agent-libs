@@ -16,7 +16,6 @@
 // under the License.
 
 //go:build !aix && !windows
-// +build !aix,!windows
 
 package file
 
@@ -26,10 +25,14 @@ import (
 )
 
 // SafeFileRotate safely rotates an existing file under path and replaces it with the tempfile
-func SafeFileRotate(path, tempfile string) error {
+func SafeFileRotate(path, tempfile string, opts ...RotateOpt) error {
+	options := rotateOpts{}
+	for _, opt := range opts {
+		opt(&options)
+	}
 
-	if e := os.Rename(tempfile, path); e != nil {
-		return e
+	if err := rename(tempfile, path, options); err != nil {
+		return err
 	}
 
 	// best-effort fsync on parent directory. The fsync is required by some
@@ -43,8 +46,8 @@ func SyncParent(path string) error {
 	parent := filepath.Dir(path)
 	f, err := os.Open(parent)
 
-	// nolint: nilerr // ignore error
 	if err != nil {
+		//lint:ignore nilerr failing open is ok
 		return nil
 	}
 	defer f.Close()

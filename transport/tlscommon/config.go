@@ -19,24 +19,20 @@ package tlscommon
 
 import (
 	"crypto/tls"
-	"sync"
+	"errors"
 
-	"github.com/joeshaw/multierror"
-
-	"github.com/elastic/elastic-agent-libs/logp/cfgwarn"
+	"github.com/elastic/elastic-agent-libs/logp"
 )
-
-var warnOnce sync.Once
 
 // Config defines the user configurable options in the yaml file.
 type Config struct {
 	Enabled              *bool                   `config:"enabled" yaml:"enabled,omitempty"`
-	VerificationMode     TLSVerificationMode     `config:"verification_mode" yaml:"verification_mode"` // one of 'none', 'full'
+	VerificationMode     TLSVerificationMode     `config:"verification_mode" yaml:"verification_mode"` // one of 'none', 'full', 'certificate' and 'strict'
 	Versions             []TLSVersion            `config:"supported_protocols" yaml:"supported_protocols,omitempty"`
 	CipherSuites         []CipherSuite           `config:"cipher_suites" yaml:"cipher_suites,omitempty"`
 	CAs                  []string                `config:"certificate_authorities" yaml:"certificate_authorities,omitempty"`
 	Certificate          CertificateConfig       `config:",inline" yaml:",inline"`
-	CurveTypes           []tlsCurveType          `config:"curve_types" yaml:"curve_types,omitempty"`
+	CurveTypes           []TLSCurveType          `config:"curve_types" yaml:"curve_types,omitempty"`
 	Renegotiation        TLSRenegotiationSupport `config:"renegotiation" yaml:"renegotiation"`
 	CASha256             []string                `config:"ca_sha256" yaml:"ca_sha256,omitempty"`
 	CATrustedFingerprint string                  `config:"ca_trusted_fingerprint" yaml:"ca_trusted_fingerprint,omitempty"`
@@ -46,12 +42,12 @@ type Config struct {
 // defined. If Certificate and CertificateKey are configured, client authentication
 // will be configured. If no CAs are configured, the host CA will be used by go
 // built-in TLS support.
-func LoadTLSConfig(config *Config) (*TLSConfig, error) {
+func LoadTLSConfig(config *Config, logger *logp.Logger) (*TLSConfig, error) {
 	if !config.IsEnabled() {
 		return nil, nil
 	}
 
-	fail := multierror.Errors{}
+	var fail []error
 	logFail := func(es ...error) {
 		for _, e := range es {
 			if e != nil {
@@ -72,8 +68,8 @@ func LoadTLSConfig(config *Config) (*TLSConfig, error) {
 	logFail(errs...)
 
 	// fail, if any error occurred when loading certificate files
-	if err = fail.Err(); err != nil {
-		return nil, err
+	if len(fail) != 0 {
+		return nil, errors.Join(fail...)
 	}
 
 	certs := make([]tls.Certificate, 0)
@@ -92,16 +88,29 @@ func LoadTLSConfig(config *Config) (*TLSConfig, error) {
 		Renegotiation:        tls.RenegotiationSupport(config.Renegotiation),
 		CASha256:             config.CASha256,
 		CATrustedFingerprint: config.CATrustedFingerprint,
+		Logger:               logger,
 	}, nil
 }
 
 // Validate values the TLSConfig struct making sure certificate sure we have both a certificate and
 // a key.
 func (c *Config) Validate() error {
-	warnOnce.Do(func() {
-		cfgwarn.Deprecate("8.0.0", "Treating the CommonName field on X.509 certificates as a host name when no Subject Alternative Names are present is going to be removed. Please update your certificates if needed.")
-	})
+	for _, v := range c.Versions {
+		if err := v.Validate(); err != nil {
+			return err
+		}
 
+	}
+	for _, cs := range c.CipherSuites {
+		if err := cs.Validate(); err != nil {
+			return err
+		}
+	}
+	for _, ct := range c.CurveTypes {
+		if err := ct.Validate(); err != nil {
+			return err
+		}
+	}
 	return c.Certificate.Validate()
 }
 

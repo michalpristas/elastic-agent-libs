@@ -19,34 +19,59 @@ package tlscommon
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
-
-	"github.com/joeshaw/multierror"
+	"time"
 
 	"github.com/elastic/elastic-agent-libs/config"
+	"github.com/elastic/elastic-agent-libs/logp"
 )
+
+// CertificateReload is the configuration for hot-reloading TLS certificates.
+// Use DefaultCertificateReload to get a value with sensible defaults (enabled,
+// 5 s reload interval).
+type CertificateReload struct {
+	Enabled        *bool         `config:"enabled" yaml:"enabled,omitempty"`
+	ReloadInterval time.Duration `config:"reload_interval" yaml:"reload_interval,omitempty"`
+}
+
+// DefaultCertificateReload returns a CertificateReload with sensible defaults:
+// enabled with a 5-second reload interval.
+func DefaultCertificateReload() CertificateReload {
+	enabled := true
+	return CertificateReload{
+		Enabled:        &enabled,
+		ReloadInterval: defaultReloadInterval,
+	}
+}
+
+// IsEnabled returns true unless certificate reload has been explicitly disabled.
+func (c *CertificateReload) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
 
 // ServerConfig defines the user configurable tls options for any TCP based service.
 type ServerConfig struct {
-	Enabled          *bool               `config:"enabled"`
-	VerificationMode TLSVerificationMode `config:"verification_mode"` // one of 'none', 'full', 'strict', 'certificate'
-	Versions         []TLSVersion        `config:"supported_protocols"`
-	CipherSuites     []CipherSuite       `config:"cipher_suites"`
-	CAs              []string            `config:"certificate_authorities"`
-	Certificate      CertificateConfig   `config:",inline"`
-	CurveTypes       []tlsCurveType      `config:"curve_types"`
-	ClientAuth       tlsClientAuth       `config:"client_authentication"` //`none`, `optional` or `required`
-	CASha256         []string            `config:"ca_sha256" yaml:"ca_sha256,omitempty"`
+	Enabled           *bool               `config:"enabled" yaml:"enabled,omitempty"`
+	VerificationMode  TLSVerificationMode `config:"verification_mode" yaml:"verification_mode,omitempty"` // one of 'none', 'full', 'strict', 'certificate'
+	Versions          []TLSVersion        `config:"supported_protocols" yaml:"supported_protocols,omitempty"`
+	CipherSuites      []CipherSuite       `config:"cipher_suites" yaml:"cipher_suites,omitempty"`
+	CAs               []string            `config:"certificate_authorities" yaml:"certificate_authorities,omitempty"`
+	Certificate       CertificateConfig   `config:",inline" yaml:",inline"`
+	CurveTypes        []TLSCurveType      `config:"curve_types" yaml:"curve_types,omitempty"`
+	ClientAuth        *TLSClientAuth      `config:"client_authentication" yaml:"client_authentication,omitempty"` //`none`, `optional` or `required`
+	CASha256          []string            `config:"ca_sha256" yaml:"ca_sha256,omitempty"`
+	CertificateReload CertificateReload   `config:"certificate_reload" yaml:"certificate_reload,omitempty"`
 }
 
 // LoadTLSServerConfig tranforms a ServerConfig into a `tls.Config` to be used directly with golang
 // network types.
-func LoadTLSServerConfig(config *ServerConfig) (*TLSConfig, error) {
+func LoadTLSServerConfig(config *ServerConfig, logger *logp.Logger) (*TLSConfig, error) {
 	if !config.IsEnabled() {
 		return nil, nil
 	}
 
-	fail := multierror.Errors{}
+	var fail []error
 	logFail := func(es ...error) {
 		for _, e := range es {
 			if e != nil {
@@ -72,13 +97,18 @@ func LoadTLSServerConfig(config *ServerConfig) (*TLSConfig, error) {
 	logFail(errs...)
 
 	// fail, if any error occurred when loading certificate files
-	if err = fail.Err(); err != nil {
-		return nil, err
+	if len(fail) != 0 {
+		return nil, errors.Join(fail...)
 	}
 
 	certs := make([]tls.Certificate, 0)
 	if cert != nil {
 		certs = []tls.Certificate{*cert}
+	}
+
+	clientAuth := TLSClientAuthNone
+	if config.ClientAuth != nil {
+		clientAuth = *config.ClientAuth
 	}
 
 	// return config if no error occurred
@@ -89,8 +119,9 @@ func LoadTLSServerConfig(config *ServerConfig) (*TLSConfig, error) {
 		ClientCAs:        cas,
 		CipherSuites:     config.CipherSuites,
 		CurvePreferences: curves,
-		ClientAuth:       tls.ClientAuthType(config.ClientAuth),
+		ClientAuth:       tls.ClientAuthType(clientAuth),
 		CASha256:         config.CASha256,
+		Logger:           logger,
 	}, nil
 }
 
@@ -125,6 +156,22 @@ func (c *ServerConfig) Validate() error {
 		// require both to be specified.
 		if c.Certificate.Certificate == "" {
 			return ErrCertificateUnspecified
+		}
+	}
+	for _, v := range c.Versions {
+		if err := v.Validate(); err != nil {
+			return err
+		}
+
+	}
+	for _, cs := range c.CipherSuites {
+		if err := cs.Validate(); err != nil {
+			return err
+		}
+	}
+	for _, ct := range c.CurveTypes {
+		if err := ct.Validate(); err != nil {
+			return err
 		}
 	}
 	return c.Certificate.Validate()

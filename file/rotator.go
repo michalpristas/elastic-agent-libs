@@ -18,15 +18,15 @@
 package file
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
-
-	"errors"
 )
 
 const (
@@ -55,6 +55,7 @@ type Rotator struct {
 	triggers []trigger
 
 	filename        string
+	extension       string
 	maxSizeBytes    uint
 	maxBackups      uint
 	interval        time.Duration
@@ -81,6 +82,14 @@ type RotatorOption func(r *Rotator)
 func MaxSizeBytes(n uint) RotatorOption {
 	return func(r *Rotator) {
 		r.maxSizeBytes = n
+	}
+}
+
+// Extension configures the file extension to use for the log file.
+// The default is "ndjson".
+func Extension(ext string) RotatorOption {
+	return func(r *Rotator) {
+		r.extension = ext
 	}
 }
 
@@ -142,6 +151,8 @@ func WithClock(clock clock) RotatorOption {
 // NewFileRotator returns a new Rotator.
 func NewFileRotator(filename string, options ...RotatorOption) (*Rotator, error) {
 	r := &Rotator{
+		filename:        filename,
+		extension:       "ndjson",
 		maxSizeBytes:    10 * 1024 * 1024, // 10 MiB
 		maxBackups:      7,
 		permissions:     0600,
@@ -168,7 +179,7 @@ func NewFileRotator(filename string, options ...RotatorOption) (*Rotator, error)
 		return nil, errors.New("the minimum time interval for log rotation is 1 second")
 	}
 
-	r.rot = newDateRotater(r.log, filename, r.clock)
+	r.rot = newDateRotater(r.log, filename, r.extension, r.clock)
 
 	shouldRotateOnStart := r.rotateOnStartup
 	if _, err := os.Stat(r.rot.ActiveFile()); os.IsNotExist(err) {
@@ -180,6 +191,7 @@ func NewFileRotator(filename string, options ...RotatorOption) (*Rotator, error)
 	if r.log != nil {
 		r.log.Debugw("Initialized file rotator",
 			"filename", r.filename,
+			"extension", r.extension,
 			"max_size_bytes", r.maxSizeBytes,
 			"max_backups", r.maxBackups,
 			"permissions", r.permissions,
@@ -234,13 +246,27 @@ func (r *Rotator) openNew() error {
 		return fmt.Errorf("failed to make directories for new file: %w", err)
 	}
 
-	_, err = os.Stat(r.rot.ActiveFile())
+	stat, err := os.Lstat(r.rot.ActiveFile())
 	if err == nil {
+		isSymlink := stat.Mode()&fs.ModeSymlink != 0
+
 		// check if the file has to be rotated before writing to it
 		reason, t := r.isRotationTriggered(0)
 		if reason == rotateReasonNoRotate {
-			return r.appendToFile()
+			// To avoid symlink following attacks, if the active file is a symlink
+			// we need to rotate it to avoid writing to the symlink target, which
+			// could be a sensitive or protected file not owned by us.
+			if isSymlink {
+				if r.log != nil {
+					r.log.Debugw("Active file is a symlink, forcing rotation", "filename", r.rot.ActiveFile())
+				}
+				reason = rotateReasonInitializing
+				t = r.clock.Now()
+			} else {
+				return r.appendToFile()
+			}
 		}
+
 		if err = r.rot.Rotate(reason, t); err != nil {
 			return fmt.Errorf("failed to rotate backups: %w", err)
 		}
@@ -273,7 +299,7 @@ func (r *Rotator) openFile() error {
 		return fmt.Errorf("failed to make directories for new file: %w", err)
 	}
 
-	r.file, err = os.OpenFile(r.rot.ActiveFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, r.permissions)
+	r.file, err = os.OpenFile(r.rot.ActiveFile(), os.O_EXCL|os.O_CREATE|os.O_WRONLY|os.O_TRUNC, r.permissions)
 	if err != nil {
 		return fmt.Errorf("failed to open new file '%s': %w", r.rot.ActiveFile(), err)
 	}
@@ -408,12 +434,12 @@ type dateRotator struct {
 	logOrderCache map[string]logOrder
 }
 
-func newDateRotater(log Logger, filename string, clock clock) rotater {
+func newDateRotater(log Logger, filename, extension string, clock clock) rotater {
 	d := &dateRotator{
 		log:            log,
 		clock:          clock,
 		filenamePrefix: filename + "-",
-		extension:      ".ndjson",
+		extension:      "." + extension,
 		format:         DateFormat,
 		logOrderCache:  make(map[string]logOrder),
 	}
@@ -471,7 +497,7 @@ func (d *dateRotator) Rotate(reason rotateReason, rotateTime time.Time) error {
 }
 
 func (d *dateRotator) RotatedFiles() []string {
-	files, err := filepath.Glob(d.filenamePrefix + "*")
+	files, err := filepath.Glob(d.filenamePrefix + "*" + d.extension)
 	if err != nil {
 		if d.log != nil {
 			d.log.Debugw("failed to list existing logs: %+v", err)

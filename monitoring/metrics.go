@@ -20,12 +20,12 @@ package monitoring
 import (
 	"encoding/json"
 	"expvar"
+	"fmt"
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/elastic/elastic-agent-libs/atomic"
 )
 
 // TsLayout is the layout to be used in the timestamp marshaling/unmarshaling.
@@ -43,8 +43,21 @@ type Int struct{ i atomic.Int64 }
 // variable will be available via expvars package as well, but can not be removed
 // anymore.
 func NewInt(r *Registry, name string, opts ...Option) *Int {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*Int)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as Int", name, existingVar))
+		}
 	}
 
 	v := &Int{}
@@ -57,9 +70,9 @@ func NewInt(r *Registry, name string, opts ...Option) *Int {
 func (v *Int) Get() int64               { return v.i.Load() }
 func (v *Int) Set(value int64)          { v.i.Store(value) }
 func (v *Int) Add(delta int64)          { v.i.Add(delta) }
-func (v *Int) Sub(delta int64)          { v.i.Sub(delta) }
-func (v *Int) Inc()                     { v.i.Inc() }
-func (v *Int) Dec()                     { v.i.Dec() }
+func (v *Int) Sub(delta int64)          { v.i.Add(-delta) }
+func (v *Int) Inc()                     { v.i.Add(1) }
+func (v *Int) Dec()                     { v.i.Add(-1) }
 func (v *Int) Visit(_ Mode, vs Visitor) { vs.OnInt(v.Get()) }
 
 // Uint is a 64bit unsigned integer variable satisfying the Var interface.
@@ -71,8 +84,21 @@ type Uint struct{ u atomic.Uint64 }
 // variable will be available via expvars package as well, but can not be removed
 // anymore.
 func NewUint(r *Registry, name string, opts ...Option) *Uint {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*Uint)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as Uint", name, existingVar))
+		}
 	}
 
 	v := &Uint{}
@@ -85,9 +111,9 @@ func NewUint(r *Registry, name string, opts ...Option) *Uint {
 func (v *Uint) Get() uint64      { return v.u.Load() }
 func (v *Uint) Set(value uint64) { v.u.Store(value) }
 func (v *Uint) Add(delta uint64) { v.u.Add(delta) }
-func (v *Uint) Sub(delta uint64) { v.u.Sub(delta) }
-func (v *Uint) Inc()             { v.u.Inc() }
-func (v *Uint) Dec()             { v.u.Dec() }
+func (v *Uint) Sub(delta uint64) { v.u.Add(-delta) }
+func (v *Uint) Inc()             { v.u.Add(1) }
+func (v *Uint) Dec()             { v.u.Add(^uint64(0)) }
 func (v *Uint) Visit(_ Mode, vs Visitor) {
 	value := v.Get() & (^uint64(1 << 63))
 	vs.OnInt(int64(value))
@@ -102,8 +128,21 @@ type Float struct{ f atomic.Uint64 }
 // variable will be available via expvars package as well, but can not be removed
 // anymore.
 func NewFloat(r *Registry, name string, opts ...Option) *Float {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*Float)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as Float", name, existingVar))
+		}
 	}
 
 	v := &Float{}
@@ -122,7 +161,7 @@ func (v *Float) Add(delta float64) {
 	for {
 		cur := v.f.Load()
 		next := math.Float64bits(math.Float64frombits(cur) + delta)
-		if v.f.CAS(cur, next) {
+		if v.f.CompareAndSwap(cur, next) {
 			return
 		}
 	}
@@ -137,8 +176,21 @@ type Bool struct{ f atomic.Bool }
 // variable will be available via expvars package as well, but can not be removed
 // anymore.
 func NewBool(r *Registry, name string, opts ...Option) *Bool {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*Bool)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as Bool", name, existingVar))
+		}
 	}
 
 	v := &Bool{}
@@ -164,8 +216,21 @@ type String struct {
 // variable will be available via expvars package as well, but can not be removed
 // anymore.
 func NewString(r *Registry, name string, opts ...Option) *String {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*String)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as String", name, existingVar))
+		}
 	}
 
 	v := &String{}
@@ -209,8 +274,21 @@ type Func struct {
 }
 
 func NewFunc(r *Registry, name string, f func(Mode, Visitor), opts ...Option) *Func {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*Func)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as Func", name, existingVar))
+		}
 	}
 
 	v := &Func{f}
@@ -218,7 +296,12 @@ func NewFunc(r *Registry, name string, f func(Mode, Visitor), opts ...Option) *F
 	return v
 }
 
-func (f *Func) Visit(m Mode, vs Visitor) { f.f(m, vs) }
+func (f *Func) Visit(m Mode, vs Visitor) {
+	if f == nil || f.f == nil {
+		return
+	}
+	f.f(m, vs)
+}
 
 func (m makeExpvar) String() string { return m() }
 
@@ -246,8 +329,21 @@ type Timestamp struct {
 
 // NewTimestamp creates and registers a new timestamp variable.
 func NewTimestamp(r *Registry, name string, opts ...Option) *Timestamp {
-	if r == nil {
-		r = Default
+	rr := r
+	if rr == nil {
+		rr = Default
+	}
+	rr.txMu.Lock()
+	defer rr.txMu.Unlock()
+
+	existingVar, r := setupMetric(r, name, opts)
+	if existingVar != nil {
+		cast, ok := existingVar.(*Timestamp)
+		if ok {
+			return cast
+		} else {
+			panicErr(fmt.Errorf("variable name %s was first registered as a %T, tried to register as Timestamp", name, existingVar))
+		}
 	}
 
 	v := &Timestamp{}
@@ -289,4 +385,24 @@ func (v *Timestamp) toString() string {
 		v.cached = v.ts.Format(TSLayout)
 	}
 	return v.cached
+}
+
+func setupMetric(reg *Registry, name string, opts []Option) (Var, *Registry) {
+	if reg == nil {
+		return nil, Default
+	}
+	vis := reg.Get(name)
+	if vis == nil {
+		return nil, reg
+	}
+
+	// Just being overly cautious.
+	// If someone tries to re-register a variable with options, should we try to "reset"
+	// the variable somehow? Even if we did, this wouldn't work 100% of the time, as we can't
+	// un-publish to expvar.
+	if len(opts) > 0 {
+		panicErr(fmt.Errorf("the variable %s cannot be re-registered with options", name))
+	}
+	return vis, reg
+
 }

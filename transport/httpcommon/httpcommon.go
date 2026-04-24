@@ -18,6 +18,11 @@
 package httpcommon
 
 import (
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -30,22 +35,55 @@ import (
 	"github.com/elastic/elastic-agent-libs/transport/tlscommon"
 )
 
+var (
+	ErrResponseLimit = errors.New("HTTP response length limit was reached")
+)
+
 // HTTPTransportSettings provides common HTTP settings for HTTP clients.
 type HTTPTransportSettings struct {
 	// TLS provides ssl/tls setup settings
 	TLS *tlscommon.Config `config:"ssl" yaml:"ssl,omitempty" json:"ssl,omitempty"`
+
+	// Auth provides option authorization header settings.
+	Auth *HTTPAuthorization `config:"auth" yaml:"auth,omitempty" json:"auth,omitempty"`
 
 	// Timeout configures the `(http.Transport).Timeout`.
 	Timeout time.Duration `config:"timeout" yaml:"timeout,omitempty" json:"timeout,omitempty"`
 
 	Proxy HTTPClientProxySettings `config:",inline" yaml:",inline"`
 
+	IdleConnTimeout time.Duration `config:"idle_connection_timeout" yaml:"idle_connection_timeout,omitempty" json:"idle_connection_timeout,omitempty"`
+
 	// Add more settings:
 	//  - DisableKeepAlive
 	//  - MaxIdleConns
-	//  - IdleConnTimeout
 	//  - ResponseHeaderTimeout
 	//  - ConnectionTimeout (currently 'Timeout' is used for both)
+}
+
+// HTTPAuthorization provides authorization settings for HTTP clients.
+type HTTPAuthorization struct {
+	Headers []struct {
+		Key   string `config:"key" yaml:"key,omitempty" json:"key,omitempty"`
+		Value string `config:"value" yaml:"value,omitempty" json:"value,omitempty"`
+	} `config:"headers" yaml:"headers,omitempty" json:"headers,omitempty"`
+	Username string `config:"username" yaml:"username,omitempty" json:"username,omitempty"`
+	Password string `config:"password" yaml:"password,omitempty" json:"password,omitempty"`
+	APIKey   string `config:"api_key" yaml:"api_key,omitempty" json:"api_key,omitempty"`
+}
+
+// ToMap transforms returns a map representation of the HTTPAuthorization to use as headers.
+func (h *HTTPAuthorization) ToMap() map[string]string {
+	mp := make(map[string]string)
+	for _, header := range h.Headers {
+		mp[header.Key] = header.Value
+	}
+	if h.APIKey != "" {
+		mp["Authorization"] = "ApiKey " + h.APIKey
+	} else if h.Username != "" && h.Password != "" {
+		mp["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(h.Username+":"+h.Password))
+	}
+	return mp
 }
 
 // WithKeepaliveSettings options can be used to modify the Keepalive
@@ -159,9 +197,14 @@ func DefaultHTTPTransportSettings() HTTPTransportSettings {
 // Unpack reads a config object into the settings.
 func (settings *HTTPTransportSettings) Unpack(cfg *config.C) error {
 	tmp := struct {
-		TLS     *tlscommon.Config `config:"ssl"`
-		Timeout time.Duration     `config:"timeout"`
-	}{Timeout: settings.Timeout}
+		TLS             *tlscommon.Config  `config:"ssl"`
+		Timeout         time.Duration      `config:"timeout"`
+		IdleConnTimeout time.Duration      `config:"idle_connection_timeout"`
+		Auth            *HTTPAuthorization `config:"auth"`
+	}{
+		Timeout:         settings.Timeout,
+		IdleConnTimeout: settings.IdleConnTimeout,
+	}
 
 	if err := cfg.Unpack(&tmp); err != nil {
 		return err
@@ -172,15 +215,19 @@ func (settings *HTTPTransportSettings) Unpack(cfg *config.C) error {
 		return err
 	}
 
-	_, err := tlscommon.LoadTLSConfig(tmp.TLS)
+	// we use no-op logger here because we are only testing for errors
+	// if any while loading ssl config
+	_, err := tlscommon.LoadTLSConfig(tmp.TLS, logp.NewNopLogger())
 	if err != nil {
 		return err
 	}
 
 	*settings = HTTPTransportSettings{
-		TLS:     tmp.TLS,
-		Timeout: tmp.Timeout,
-		Proxy:   proxy,
+		TLS:             tmp.TLS,
+		Auth:            tmp.Auth,
+		Timeout:         tmp.Timeout,
+		Proxy:           proxy,
+		IdleConnTimeout: tmp.IdleConnTimeout,
 	}
 	return nil
 }
@@ -199,6 +246,10 @@ func (settings *HTTPTransportSettings) RoundTripper(opts ...TransportOption) (ht
 		}
 	}
 
+	if extra.logger == nil {
+		extra.logger = logp.NewLogger("")
+	}
+
 	for _, opt := range opts {
 		if dialOpt, ok := opt.(dialerOption); ok {
 			dialer = dialOpt.baseDialer()
@@ -209,12 +260,12 @@ func (settings *HTTPTransportSettings) RoundTripper(opts ...TransportOption) (ht
 		dialer = transport.NetDialer(settings.Timeout)
 	}
 
-	tls, err := tlscommon.LoadTLSConfig(settings.TLS)
+	tls, err := tlscommon.LoadTLSConfig(settings.TLS, extra.logger)
 	if err != nil {
 		return nil, err
 	}
 
-	tlsDialer := transport.TLSDialer(dialer, tls, settings.Timeout)
+	tlsDialer := transport.TLSDialer(dialer, tls, settings.Timeout, extra.logger)
 	for _, opt := range opts {
 		if dialOpt, ok := opt.(dialerModOption); ok {
 			dialer = dialOpt.applyDialer(settings, dialer)
@@ -237,6 +288,10 @@ func (settings *HTTPTransportSettings) RoundTripper(opts ...TransportOption) (ht
 		rt = settings.httpRoundTripper(tls, dialer, tlsDialer, opts...)
 	}
 
+	if settings.Auth != nil {
+		opts = append(opts, WithHeaderRoundTripper(settings.Auth.ToMap()))
+	}
+
 	for _, opt := range opts {
 		if rtOpt, ok := opt.(roundTripperOption); ok {
 			rt = rtOpt.applyRoundTripper(settings, rt)
@@ -250,11 +305,9 @@ func (settings *HTTPTransportSettings) httpRoundTripper(
 	dialer, tlsDialer transport.Dialer,
 	opts ...TransportOption,
 ) *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.DialContext = nil
-	t.DialTLSContext = nil
-	t.Dial = dialer.Dial       // nolint: staticcheck // use deprecated function to preserve functionality
-	t.DialTLS = tlsDialer.Dial // nolint: staticcheck // use deprecated function to preserve functionality
+	t := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // always an *http.Transport
+	t.DialContext = dialer.DialContext
+	t.DialTLSContext = tlsDialer.DialContext
 	t.TLSClientConfig = tls.ToConfig()
 	t.ForceAttemptHTTP2 = false
 	t.Proxy = settings.Proxy.ProxyFunc()
@@ -405,4 +458,69 @@ func WithLogger(logger *logp.Logger) TransportOption {
 	return extraOptionFunc(func(s *extraSettings) {
 		s.logger = logger
 	})
+}
+
+// ReadAll returns the whole response body as bytes.
+// This is an optimized version of `io.ReadAll`.
+//
+// Use `ReadAllWithLimit` with a reasonable limit when possible! Avoid reading HTTP responses without a limit!
+// A malicious server might serve a `Content-Length` header with a value too high to handle
+// or the server might serve a response body that is too long and can crash the client with OOM.
+func ReadAll(resp *http.Response) ([]byte, error) {
+	return ReadAllWithLimit(resp, -1)
+}
+
+// ReadAllWithLimit returns the whole response body as bytes respecting the given limit.
+// This is an optimized version of `io.ReadAll`.
+//
+// If the `limit` is 0, an empty byte slice is returned.
+// If the `limit` is a negative value, e.g `-1`, the limit is ignored and the entire response body is returned.
+// If the `Content-Length` header was served and its value exceeds the limit, the `ErrResponseLimit` error is returned.
+// If the body length is not known in advance, it reads from the body up to the set limit and returns a partial response without an error.
+//
+// Avoid reading HTTP responses without a limit and use a reasonable limit instead!
+// A malicious server might serve a `Content-Length` header with a value too high to handle
+// or the server might serve a response body that is too long and can crash the client with OOM.
+func ReadAllWithLimit(resp *http.Response, limit int64) ([]byte, error) {
+	if resp == nil {
+		return nil, errors.New("response cannot be nil")
+	}
+	switch {
+	// nothing to read according to the server or limit
+	case resp.ContentLength == 0 || limit == 0 || resp.StatusCode == http.StatusNoContent:
+		return []byte{}, nil
+
+	// here if the limit is negative, e.g. `-1` it's ignored,
+	// limit == 0 is handled above
+	case limit > 0 && resp.ContentLength > limit:
+		return nil, fmt.Errorf("received Content-Length %d exceeds the set limit %d: %w", resp.ContentLength, limit, ErrResponseLimit)
+
+	// if we know the body length, we can allocate the buffer only once for the most efficient read
+	case resp.ContentLength >= 0:
+		body := make([]byte, resp.ContentLength)
+		_, err := io.ReadFull(resp.Body, body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the response body with a known length %d: %w", resp.ContentLength, err)
+		}
+		return body, nil
+
+	default:
+		// using `bytes.NewBuffer` + `io.Copy` is much faster than `io.ReadAll`
+		// see https://github.com/elastic/beats/issues/36151#issuecomment-1931696767
+		buf := bytes.NewBuffer(nil)
+		var err error
+		if limit > 0 {
+			_, err = io.Copy(buf, io.LimitReader(resp.Body, limit))
+		} else {
+			_, err = io.Copy(buf, resp.Body)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the response body with unknown length: %w", err)
+		}
+		body := buf.Bytes()
+		if body == nil {
+			body = []byte{}
+		}
+		return body, nil
+	}
 }

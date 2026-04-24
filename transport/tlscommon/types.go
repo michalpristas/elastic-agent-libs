@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 )
 
 var (
@@ -71,9 +72,11 @@ var tlsCipherSuites = map[string]CipherSuite{
 	"TLS-CHACHA20-POLY1305-SHA256": CipherSuite(tls.TLS_CHACHA20_POLY1305_SHA256),
 }
 
+var supportedCipherSuites = make(map[CipherSuite]string, len(tlsCipherSuites))
 var tlsCipherSuitesInverse = make(map[CipherSuite]string, len(tlsCipherSuites))
 var tlsRenegotiationSupportTypesInverse = make(map[TLSRenegotiationSupport]string, len(tlsRenegotiationSupportTypes))
 var tlsVerificationModesInverse = make(map[TLSVerificationMode]string, len(tlsVerificationModes))
+var tlsClientAuthTypesInverse = make(map[TLSClientAuth]string, len(tlsClientAuthTypes))
 
 // Init creates a inverse representation of the values mapping.
 func init() {
@@ -88,13 +91,18 @@ func init() {
 	for name, t := range tlsVerificationModes {
 		tlsVerificationModesInverse[t] = name
 	}
+
+	for name, t := range tlsClientAuthTypes {
+		tlsClientAuthTypesInverse[t] = name
+	}
 }
 
-var tlsCurveTypes = map[string]tlsCurveType{
-	"P-256":  tlsCurveType(tls.CurveP256),
-	"P-384":  tlsCurveType(tls.CurveP384),
-	"P-521":  tlsCurveType(tls.CurveP521),
-	"X25519": tlsCurveType(tls.X25519),
+var supportedCurveTypes = make(map[TLSCurveType]string, len(tlsCurveTypes))
+var tlsCurveTypes = map[string]TLSCurveType{
+	"P-256":  TLSCurveType(tls.CurveP256),
+	"P-384":  TLSCurveType(tls.CurveP384),
+	"P-521":  TLSCurveType(tls.CurveP521),
+	"X25519": TLSCurveType(tls.X25519),
 }
 
 var tlsRenegotiationSupportTypes = map[string]TLSRenegotiationSupport{
@@ -103,24 +111,24 @@ var tlsRenegotiationSupportTypes = map[string]TLSRenegotiationSupport{
 	"freely": TLSRenegotiationSupport(tls.RenegotiateFreelyAsClient),
 }
 
-type tlsClientAuth int
+type TLSClientAuth int
 
 const (
-	tlsClientAuthNone     tlsClientAuth = tlsClientAuth(tls.NoClientCert)
-	tlsClientAuthOptional               = tlsClientAuth(tls.VerifyClientCertIfGiven)
-	tlsClientAuthRequired               = tlsClientAuth(tls.RequireAndVerifyClientCert)
+	TLSClientAuthNone     TLSClientAuth = TLSClientAuth(tls.NoClientCert)
+	TLSClientAuthOptional               = TLSClientAuth(tls.VerifyClientCertIfGiven)
+	TLSClientAuthRequired               = TLSClientAuth(tls.RequireAndVerifyClientCert)
 
 	unknownType = "unknown"
 )
 
-var tlsClientAuthTypes = map[string]tlsClientAuth{
-	"none":     tlsClientAuthNone,
-	"optional": tlsClientAuthOptional,
-	"required": tlsClientAuthRequired,
+var tlsClientAuthTypes = map[string]TLSClientAuth{
+	"none":     TLSClientAuthNone,
+	"optional": TLSClientAuthOptional,
+	"required": TLSClientAuthRequired,
 }
 
 // TLSVerificationMode represents the type of verification to do on the remote host:
-// `none`, `certificate`, and `full` and we default to `full`.
+// `none`, `certificate`, `full` and `strict` - we default to `full`.
 // Internally this option is transformed into the `insecure` field in the `tls.Config` struct.
 type TLSVerificationMode uint8
 
@@ -133,7 +141,6 @@ const (
 )
 
 var tlsVerificationModes = map[string]TLSVerificationMode{
-	"":            VerifyFull,
 	"full":        VerifyFull,
 	"strict":      VerifyStrict,
 	"none":        VerifyNone,
@@ -155,46 +162,125 @@ func (m TLSVerificationMode) MarshalText() ([]byte, error) {
 	return nil, fmt.Errorf("could not marshal '%+v' to text", m)
 }
 
-// Unpack unpacks the string into constants.
-func (m *TLSVerificationMode) Unpack(in interface{}) error {
+// Unpack unpacks the input into a TLSVerificationMode.
+func (m *TLSVerificationMode) Unpack(in any) error {
 	if in == nil {
 		*m = VerifyFull
 		return nil
 	}
+	switch o := in.(type) {
+	case string:
+		if o == "" {
+			*m = VerifyFull
+			return nil
+		}
 
-	s, ok := in.(string)
-	if !ok {
-		return fmt.Errorf("verification mode must be an identifier")
+		mode, found := tlsVerificationModes[o]
+		if !found {
+			return fmt.Errorf("unknown verification mode '%v'", o)
+		}
+		*m = mode
+	case int64:
+		if o < 0 || o > math.MaxUint8 {
+			return fmt.Errorf("unknown verification mode '%d'", o)
+		}
+		*m = TLSVerificationMode(uint8(o))
+	case uint64:
+		if o > math.MaxUint8 {
+			return fmt.Errorf("unknown verification mode '%d'", o)
+		}
+		*m = TLSVerificationMode(uint8(o))
+	default:
+		return fmt.Errorf("verification mode is an unknown type: %T", o)
 	}
-
-	mode, found := tlsVerificationModes[s]
-	if !found {
-		return fmt.Errorf("unknown verification mode '%v'", s)
-	}
-
-	*m = mode
 	return nil
 }
 
-func (m *tlsClientAuth) Unpack(s string) error {
-	mode, found := tlsClientAuthTypes[s]
-	if !found {
-		return fmt.Errorf("unknown client authentication mode'%v'", s)
+func (m *TLSVerificationMode) Validate() error {
+	if *m > VerifyStrict {
+		return fmt.Errorf("unsupported verification mode: %v", m)
 	}
+	return nil
+}
 
-	*m = mode
+func (m TLSClientAuth) String() string {
+	if s, ok := tlsClientAuthTypesInverse[m]; ok {
+		return s
+	}
+	return unknownType
+}
+
+func (m TLSClientAuth) MarshalText() ([]byte, error) {
+	if s, ok := tlsClientAuthTypesInverse[m]; ok {
+		return []byte(s), nil
+	}
+	return nil, fmt.Errorf("could not marshal '%+v' to text", m)
+}
+
+func (m *TLSClientAuth) Unpack(in any) error {
+	if in == nil {
+		*m = TLSClientAuthNone
+		return nil
+	}
+	switch o := in.(type) {
+	case string:
+		if o == "" {
+			*m = TLSClientAuthNone
+			return nil
+		}
+		mode, found := tlsClientAuthTypes[o]
+		if !found {
+			return fmt.Errorf("unknown client authentication mode '%v'", o)
+		}
+
+		*m = mode
+	case uint64:
+		if o > math.MaxInt {
+			return fmt.Errorf("unknown client authentication mode '%d'", o)
+		}
+		*m = TLSClientAuth(int(o))
+	case int64: // underlying type is int so we need both uint64 and int64 as options for TLSClientAuth
+		if o < math.MinInt || o > math.MaxInt {
+			return fmt.Errorf("unknown client authentication mode '%d'", o)
+		}
+		*m = TLSClientAuth(int(o))
+	default:
+		return fmt.Errorf("client auth mode is an unknown type: %T", o)
+	}
 	return nil
 }
 
 type CipherSuite uint16
 
-func (cs *CipherSuite) Unpack(s string) error {
-	suite, found := tlsCipherSuites[s]
-	if !found {
-		return fmt.Errorf("invalid tls cipher suite '%v'", s)
-	}
+func (cs *CipherSuite) Unpack(i any) error {
+	switch o := i.(type) {
+	case string:
+		suite, found := tlsCipherSuites[o]
+		if !found {
+			return fmt.Errorf("invalid tls cipher suite '%v'", o)
+		}
 
-	*cs = suite
+		*cs = suite
+	case int64:
+		if o < 0 || o > math.MaxUint16 {
+			return fmt.Errorf("invalid tls cipher suite '%d'", o)
+		}
+		*cs = CipherSuite(uint16(o))
+	case uint64:
+		if o > math.MaxUint16 {
+			return fmt.Errorf("invalid tls cipher suite '%d'", o)
+		}
+		*cs = CipherSuite(uint16(o))
+	default:
+		return fmt.Errorf("cipher suite is an unknown type: %T", o)
+	}
+	return nil
+}
+
+func (cs *CipherSuite) Validate() error {
+	if _, ok := supportedCipherSuites[*cs]; !ok {
+		return fmt.Errorf("unsupported tls cipher suite: %s", tls.CipherSuiteName(uint16(*cs)))
+	}
 	return nil
 }
 
@@ -205,15 +291,37 @@ func (cs CipherSuite) String() string {
 	return unknownType
 }
 
-type tlsCurveType tls.CurveID
+type TLSCurveType tls.CurveID
 
-func (ct *tlsCurveType) Unpack(s string) error {
-	t, found := tlsCurveTypes[s]
-	if !found {
-		return fmt.Errorf("invalid tls curve type '%v'", s)
+func (ct *TLSCurveType) Unpack(i any) error {
+	switch o := i.(type) {
+	case string:
+		t, found := tlsCurveTypes[o]
+		if !found {
+			return fmt.Errorf("invalid tls curve type '%v'", o)
+		}
+
+		*ct = t
+	case int64:
+		if o < 0 || o > math.MaxUint16 {
+			return fmt.Errorf("invalid tls curve type '%d'", o)
+		}
+		*ct = TLSCurveType(uint16(o))
+	case uint64:
+		if o > math.MaxUint16 {
+			return fmt.Errorf("invalid tls curve type '%d'", o)
+		}
+		*ct = TLSCurveType(uint16(o))
+	default:
+		return fmt.Errorf("tls curve type is an unsupported input type: %T", o)
 	}
+	return nil
+}
 
-	*ct = t
+func (ct *TLSCurveType) Validate() error {
+	if _, ok := supportedCurveTypes[*ct]; !ok {
+		return fmt.Errorf("unsupported curve type: %s", tls.CurveID(*ct).String())
+	}
 	return nil
 }
 
@@ -226,13 +334,28 @@ func (r TLSRenegotiationSupport) String() string {
 	return "<" + unknownType + ">"
 }
 
-func (r *TLSRenegotiationSupport) Unpack(s string) error {
-	t, found := tlsRenegotiationSupportTypes[s]
-	if !found {
-		return fmt.Errorf("invalid tls renegotiation type '%v'", s)
-	}
+func (r *TLSRenegotiationSupport) Unpack(i any) error {
+	switch o := i.(type) {
+	case string:
+		t, found := tlsRenegotiationSupportTypes[o]
+		if !found {
+			return fmt.Errorf("invalid tls renegotiation type '%v'", o)
+		}
 
-	*r = t
+		*r = t
+	case int64:
+		if o < math.MinInt || o > math.MaxInt {
+			return fmt.Errorf("invalid tls renegotiation type '%d'", o)
+		}
+		*r = TLSRenegotiationSupport(int(o))
+	case uint64:
+		if o > math.MaxInt {
+			return fmt.Errorf("invalid tls renegotiation type '%d'", o)
+		}
+		*r = TLSRenegotiationSupport(int(o))
+	default:
+		return fmt.Errorf("tls renegotation support is an unknown type: %T", o)
+	}
 	return nil
 }
 
@@ -244,7 +367,7 @@ func (r TLSRenegotiationSupport) MarshalText() ([]byte, error) {
 	return nil, fmt.Errorf("could not marshal '%+v' to text", r)
 }
 
-func (r TLSRenegotiationSupport) MarshalYAML() (interface{}, error) {
+func (r TLSRenegotiationSupport) MarshalYAML() (any, error) {
 	if t, found := tlsRenegotiationSupportTypesInverse[r]; found {
 		return t, nil
 	}
@@ -254,9 +377,10 @@ func (r TLSRenegotiationSupport) MarshalYAML() (interface{}, error) {
 
 // CertificateConfig define a common set of fields for a certificate.
 type CertificateConfig struct {
-	Certificate string `config:"certificate" yaml:"certificate,omitempty"`
-	Key         string `config:"key" yaml:"key,omitempty"`
-	Passphrase  string `config:"key_passphrase" yaml:"key_passphrase,omitempty"`
+	Certificate    string `config:"certificate" yaml:"certificate,omitempty"`
+	Key            string `config:"key" yaml:"key,omitempty"`
+	Passphrase     string `config:"key_passphrase" yaml:"key_passphrase,omitempty"`
+	PassphrasePath string `config:"key_passphrase_path" yaml:"key_passphrase_path,omitempty"`
 }
 
 // Validate validates the CertificateConfig

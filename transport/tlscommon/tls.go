@@ -25,7 +25,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"strings"
 
@@ -47,16 +46,24 @@ func LoadCertificate(config *CertificateConfig) (*tls.Certificate, error) {
 	}
 
 	log := logp.NewLogger(logSelector)
+	passphrase := config.Passphrase
+	if passphrase == "" && config.PassphrasePath != "" {
+		p, err := os.ReadFile(config.PassphrasePath)
+		if err != nil {
+			return nil, fmt.Errorf("unable to read passphrase_file: %w", err)
+		}
+		passphrase = string(p)
+	}
 
-	certPEM, err := ReadPEMFile(log, certificate, config.Passphrase)
+	certPEM, err := ReadPEMFile(log, certificate, passphrase)
 	if err != nil {
 		log.Errorf("Failed reading certificate file %v: %+v", certificate, err)
 		return nil, fmt.Errorf("%w %v", err, certificate)
 	}
 
-	keyPEM, err := ReadPEMFile(log, key, config.Passphrase)
+	keyPEM, err := ReadPEMFile(log, key, passphrase)
 	if err != nil {
-		log.Errorf("Failed reading key file %v: %+v", key, err)
+		log.Errorf("Failed reading key file: %+v", err)
 		return nil, fmt.Errorf("%w %v", err, key)
 	}
 
@@ -66,7 +73,14 @@ func LoadCertificate(config *CertificateConfig) (*tls.Certificate, error) {
 		return nil, err
 	}
 
-	log.Debugf("Loading certificate: %v and key %v", certificate, key)
+	// Do not log the key if it was provided as a string in the configuration to avoid
+	// leaking private keys in the debug logs. Log when the key is a file path.
+	if IsPEMString(key) {
+		log.Debugf("Loading certificate: %v with key from PEM string in config", certificate)
+	} else {
+		log.Debugf("Loading certificate: %v and key %v", certificate, key)
+	}
+
 	return &cert, nil
 }
 
@@ -82,11 +96,12 @@ func ReadPEMFile(log *logp.Logger, s, passphrase string) ([]byte, error) {
 	}
 	defer r.Close()
 
-	content, err := ioutil.ReadAll(r)
+	content, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
 
+	var errs error
 	for len(content) > 0 {
 		var block *pem.Block
 
@@ -98,33 +113,30 @@ func ReadPEMFile(log *logp.Logger, s, passphrase string) ([]byte, error) {
 			break
 		}
 
-		if x509.IsEncryptedPEMBlock(block) { //nolint: staticcheck // deprecated, we have to get rid of it
-			var buffer []byte
-			var err error
-			if len(pass) == 0 {
-				err = errors.New("no passphrase available")
-			} else {
-				// Note, decrypting pem might succeed even with wrong password, but
-				// only noise will be stored in buffer in this case.
-				buffer, err = x509.DecryptPEMBlock(block, pass) //nolint: staticcheck // deprecated, we have to get rid of it
-			}
-
+		switch {
+		case x509.IsEncryptedPEMBlock(block): //nolint: staticcheck // deprecated, we have to get rid of it
+			block, err := decryptPKCS1Key(*block, pass)
 			if err != nil {
-				log.Errorf("Dropping encrypted pem '%v' block read from %v. %+v",
-					block.Type, r, err)
+				log.Errorf("Dropping encrypted pem block with private key, block type '%s': %s", block.Type, err)
+				errs = errors.Join(errs, err)
 				continue
 			}
-
-			// DEK-Info contains encryption info. Remove header to mark block as
-			// unencrypted.
-			delete(block.Headers, "DEK-Info")
-			block.Bytes = buffer
+			blocks = append(blocks, &block)
+		case block.Type == "ENCRYPTED PRIVATE KEY":
+			block, err := decryptPKCS8Key(*block, pass)
+			if err != nil {
+				log.Errorf("Dropping encrypted pem block with private key, block type '%s', could not decrypt as PKCS8: %s", block.Type, err)
+				errs = errors.Join(errs, err)
+				continue
+			}
+			blocks = append(blocks, &block)
+		default:
+			blocks = append(blocks, block)
 		}
-		blocks = append(blocks, block)
 	}
 
 	if len(blocks) == 0 {
-		return nil, errors.New("no PEM blocks")
+		return nil, errors.Join(errors.New("no PEM blocks"), errs)
 	}
 
 	// re-encode available, decrypted blocks
@@ -157,7 +169,7 @@ func LoadCertificateAuthorities(CAs []string) (*x509.CertPool, []error) {
 		}
 		defer r.Close()
 
-		pemData, err := ioutil.ReadAll(r)
+		pemData, err := io.ReadAll(r)
 		if err != nil {
 			log.Errorf("Failed reading CA certificate: %+v", err)
 			errors = append(errors, fmt.Errorf("%w reading %v", err, r))
@@ -214,7 +226,7 @@ type PEMReader struct {
 // NewPEMReader returns a new PEMReader.
 func NewPEMReader(certificate string) (*PEMReader, error) {
 	if IsPEMString(certificate) {
-		return &PEMReader{reader: ioutil.NopCloser(strings.NewReader(certificate)), debugStr: "inline"}, nil
+		return &PEMReader{reader: io.NopCloser(strings.NewReader(certificate)), debugStr: "inline"}, nil
 	}
 
 	r, err := os.Open(certificate)
