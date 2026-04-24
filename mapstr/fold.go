@@ -18,6 +18,8 @@
 package mapstr
 
 import (
+	"time"
+
 	structform "github.com/elastic/go-structform"
 	"github.com/elastic/go-structform/gotype"
 )
@@ -118,6 +120,10 @@ func (m M) Fold(v structform.ExtVisitor) error {
 			}
 		case map[string]interface{}:
 			if err := M(x).Fold(v); err != nil {
+				return err
+			}
+		case time.Time:
+			if err := v.OnString(x.Format(time.RFC3339Nano)); err != nil {
 				return err
 			}
 		case []interface{}:

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -84,10 +85,13 @@ func TestFoldProducesValidJSON(t *testing.T) {
 		"nested":  M{"key": "value"},
 		"count":   42,
 		"tags":    []string{"a", "b"},
+		"time":    time.Now(),
 	}
 	output := foldToJSON(t, m)
 	var parsed map[string]interface{}
 	require.NoError(t, json.Unmarshal(output, &parsed))
+
+	assert.Equal(t, m["time"].(time.Time).Format(time.RFC3339Nano), parsed["time"])
 }
 
 // TestFoldErrorPropagation verifies that errors from the visitor bubble up
